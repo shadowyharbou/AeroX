@@ -11,6 +11,9 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+
+#define JSON_NOEXCEPTION 1
+#include <nlohmann/json.hpp>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -273,14 +276,50 @@ bool WriteLicenseKey(const std::filesystem::path& path,
 // AeroX license gate. The key is stored locally (0600) and re-used on later
 // launches; server-side subscription validation plugs into the same file once
 // the license API is deployed.
-bool EnsureAeroxLicense(const mocktail::runtime::RuntimePaths& paths) {
+bool ValidateAeroxLicenseRemotely(
+    const std::string& key,
+    const std::shared_ptr<mocktail::services::HttpClient>& http_client) {
+  const char* endpoint = std::getenv("AEROX_LICENSE_ENDPOINT");
+  if (endpoint == nullptr || endpoint[0] == '\0') {
+    return true;
+  }
+  nlohmann::json request_body = {
+      {"key", key},
+      {"product", "aerox"},
+      {"build", "2.748"},
+  };
+  mocktail::services::HttpRequest request;
+  request.url = endpoint;
+  request.timeout_ms = 10000;
+  request.maximum_body_bytes = 4096;
+  request.follow_redirects = false;
+  request.headers = {"Accept: application/json", "Content-Type: application/json"};
+  const mocktail::services::HttpResponse response =
+      http_client->Post(request, request_body.dump());
+  if (!response.transport_ok) {
+    std::cerr << "[aerox] license service unavailable; try again later\n";
+    return false;
+  }
+  const nlohmann::json body =
+      nlohmann::json::parse(response.body, nullptr, false);
+  if (response.status_code != 200 || body.is_discarded() ||
+      !body.value("active", false)) {
+    return false;
+  }
+  return true;
+}
+
+bool EnsureAeroxLicense(
+    const mocktail::runtime::RuntimePaths& paths,
+    const std::shared_ptr<mocktail::services::HttpClient>& http_client) {
   const char* skip = std::getenv("AEROX_SKIP_LICENSE");
   if (skip != nullptr && std::strcmp(skip, "1") == 0) {
     return true;
   }
   const std::filesystem::path license_path = AeroxLicensePath(paths);
   std::string key;
-  if (ReadLicenseKey(license_path, &key)) {
+  if (ReadLicenseKey(license_path, &key) &&
+      ValidateAeroxLicenseRemotely(key, http_client)) {
     return true;
   }
   const char* error_text = nullptr;
@@ -292,6 +331,10 @@ bool EnsureAeroxLicense(const mocktail::runtime::RuntimePaths& paths) {
     }
     if (key.size() < 8) {
       error_text = "That key looks too short. Check it and try again.";
+      continue;
+    }
+    if (!ValidateAeroxLicenseRemotely(key, http_client)) {
+      error_text = "That key is inactive or expired.";
       continue;
     }
     if (!WriteLicenseKey(license_path, key)) {
@@ -541,7 +584,7 @@ int main(int argc, char* argv[]) {
   if (command_line.options.mode == mocktail::runtime::CommandMode::kRun &&
       command_line.options.window_mode !=
           mocktail::runtime::WindowMode::kHeadless &&
-      !EnsureAeroxLicense(paths)) {
+      !EnsureAeroxLicense(paths, std::make_shared<mocktail::services::CurlHttpClient>())) {
     std::cerr << "[aerox] a license key is required to start AeroX\n";
     return EXIT_FAILURE;
   }
