@@ -290,17 +290,29 @@ void** LendCapabilities(void* closure) {
 }
 
 std::string WithIdentityPrelude(const std::string& source) {
+  if (const char* off = std::getenv("AEROX_AGENT_NO_PRELUDE");
+      off != nullptr && off[0] == '1') {
+    return source;
+  }
+  // The game's global table rejects writes to some names, and a failing
+  // assignment aborts the whole chunk with "table index is nil". Install the
+  // identity helpers inside a pcall so a locked environment cannot stop the
+  // script that follows.
   static constexpr char kPrelude[] =
-      "local __aerox_identity = 8\n"
-      "getthreadidentity = function() return __aerox_identity end\n"
-      "getidentity = getthreadidentity\n"
-      "setthreadidentity = function(n)\n"
-      "  local old = __aerox_identity\n"
-      "  n = tonumber(n)\n"
-      "  if n ~= nil and n >= 0 and n <= 8 then __aerox_identity = n end\n"
-      "  return old\n"
-      "end\n"
-      "setidentity = setthreadidentity\n";
+      "pcall(function()\n"
+      "  if getthreadidentity == nil then\n"
+      "    local id = 8\n"
+      "    getthreadidentity = function() return id end\n"
+      "    getidentity = getthreadidentity\n"
+      "    setthreadidentity = function(n)\n"
+      "      local old = id\n"
+      "      n = tonumber(n)\n"
+      "      if n ~= nil and n >= 0 and n <= 8 then id = n end\n"
+      "      return old\n"
+      "    end\n"
+      "    setidentity = setthreadidentity\n"
+      "  end\n"
+      "end)\n";
   return std::string(kPrelude) + source;
 }
 
@@ -355,7 +367,10 @@ bool ExecuteSource(void* lua_state, const std::string& source,
           static_cast<unsigned char*>(closure) + kClosureEnvironment);
     }
   }
-  if (chunk_environment != nullptr && IsMapped(chunk_environment)) {
+  const char* caps_off = std::getenv("AEROX_AGENT_NO_CAPS");
+  const bool lend_caps = !(caps_off != nullptr && caps_off[0] == '1');
+  if (lend_caps && chunk_environment != nullptr &&
+      IsMapped(chunk_environment)) {
     mask_slot = static_cast<unsigned char*>(chunk_environment) +
                 kEnvironmentMask;
     saved_mask = *reinterpret_cast<void**>(mask_slot);
