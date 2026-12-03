@@ -23,7 +23,7 @@ jobs:
           set -Eeuo pipefail
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            flatpak flatpak-builder elfutils
+            flatpak flatpak-builder elfutils librsvg2-common shared-mime-info
           sudo flatpak remote-add --if-not-exists flathub \
             https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak remote-add --user --if-not-exists flathub \
