@@ -222,8 +222,54 @@ getfilesize = function(p)
   if v == nil then error("aerox: no such file: " .. tostring(p), 2) end
   return #v
 end
+copyfile = function(a, b)
+  a, b = __norm(a), __norm(b)
+  if not __fs.files[a] then error("aerox: no such file: " .. a, 2) end
+  if not __parent_exists(b) then error("aerox: parent folder does not exist", 2) end
+  __fs.files[b] = __fs.files[a]
+  __fs.writes[b] = __fs.files[b]
+  __fs.dels[b] = nil
+  __flush_now()
+end
+movefile = function(a, b)
+  a, b = __norm(a), __norm(b)
+  if not __fs.files[a] then error("aerox: no such file: " .. a, 2) end
+  if not __parent_exists(b) then error("aerox: parent folder does not exist", 2) end
+  __fs.files[b] = __fs.files[a]
+  __fs.writes[b] = __fs.files[b]
+  __fs.files[a] = nil
+  __fs.writes[a] = nil
+  __fs.dels[a] = true
+  __flush_now()
+end
+renamefile = movefile
+loadfile = function(p, chunkname)
+  local source = readfile(p)
+  local fn, err = __aerox_loadstring(source, chunkname or "@" .. __norm(p))
+  if fn then return fn end
+  return nil, err
+end
+dofile = function(p)
+  local fn, err = loadfile(p)
+  if not fn then error(err, 2) end
+  return fn()
+end
 getcustomasset = function(p) error("aerox: getcustomasset needs the host", 2) end
 
+__aerox_loadstring = function(source, chunkname)
+  local compiled = coroutine.yield("\31aerox-compile" .. #tostring(source) .. "\31" .. tostring(source) .. #tostring(chunkname or "") .. "\31" .. tostring(chunkname or ""))
+  if compiled == nil then return nil, "aerox: compile failed" end
+  if compiled:sub(1, 2) == "!!" then return nil, compiled:sub(3) end
+  local fn = coroutine.yield("\31aerox-run" .. #compiled .. "\31" .. compiled)
+  if fn == nil then return nil, "aerox: compile failed" end
+  if fn:sub(1, 2) == "!!" then return nil, fn:sub(3) end
+  return fn
+end
+loadstring = function(source, chunkname) return __aerox_loadstring(source, chunkname) end
+identifyexecutor = function() return "AeroX", "AeroX" end
+getexecutorname = identifyexecutor
+is_sirhurt_closure = function() return false end
+secure_load = nil
 getgenv = function() return _G end
 _G.__aerox_fs_flush = __flush_now
 makestring = function(s) return tostring(s) end;

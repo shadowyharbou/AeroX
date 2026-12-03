@@ -419,9 +419,10 @@ bool ExecuteSource(void* lua_state, const std::string& source,
   // applies it through the C++ sandbox before the run is reported.
   int status = resume(thread, lua_state, 0);
   for (int yields = 0; status == 4 && yields < 10000; ++yields) {
+    int passed = 0;
     std::size_t length = 0;
     const char* yielded = tostring(thread, -1, &length);
-    if (yielded != nullptr && length >= 12) {
+    if (yielded != nullptr && length > 6) {
       const std::string value(yielded, length);
       if (aerox::api::IsFlushMarker(value)) {
         const std::string failure = aerox::api::ApplyFlush(value.substr(12));
@@ -429,9 +430,23 @@ bool ExecuteSource(void* lua_state, const std::string& source,
           std::fprintf(stderr, "[aerox.agent] flush failed: %s\n",
                        failure.c_str());
         }
+      } else if (value.compare(0, 15, "\x1f" "aerox-compile") == 0) {
+        // The client disabled its own loadstring. Compile the source with the
+        // in-process Luau compiler and load the closure onto the suspended
+        // thread; resuming with nargs=1 hands it back as the value the
+        // script's coroutine.yield returns.
+        const std::string source = value.substr(15);
+        const aerox::luau::CompileResult compiled =
+            aerox::luau::CompileToWireBytecode(source, "=aerox-loadstring");
+        if (compiled &&
+            load(thread, "=aerox-loadstring",
+                 reinterpret_cast<const char*>(compiled.bytecode.data()),
+                 compiled.bytecode.size(), 0) == 0) {
+          passed = 1;
+        }
       }
     }
-    status = resume(thread, nullptr, 0);
+    status = resume(thread, nullptr, passed);
   }
 
   if (default_mask_slot != nullptr) {
