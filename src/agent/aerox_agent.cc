@@ -42,8 +42,9 @@ constexpr std::size_t kEnvironmentMask = 0x70;
 constexpr std::size_t kTValueSize = 16;
 
 // Capability bits the sandbox checks. The full set opens every field the
-// client exposes to its own scripts.
-constexpr std::uint64_t kFullCapabilityMask = 0xffffffffffffffffULL;
+// client exposes to its own scripts. Mutable because the sandbox stores a
+// pointer to it, not a copy.
+std::uint64_t g_full_capability_mask = 0xffffffffffffffffULL;
 
 // Offsets are relative to the mapped ELF image base for each supported
 // payload. Every entry is validated against the expected entry bytes before
@@ -292,27 +293,26 @@ bool ExecuteSource(void* lua_state, const std::string& source,
   void* environment = nullptr;
   void* saved_mask = nullptr;
   void* mask_slot = nullptr;
-  if constexpr (true) {
-    const std::uintptr_t top_slot =
-        *reinterpret_cast<std::uintptr_t*>(
-            static_cast<unsigned char*>(thread) + kLuaStateTop);
-    closure = *reinterpret_cast<void**>(
-        reinterpret_cast<unsigned char*>(top_slot) - kTValueSize);
-    if (closure != nullptr) {
-      environment = *reinterpret_cast<void**>(
-          static_cast<unsigned char*>(closure) + kClosureEnvironment);
-    }
-    if (environment != nullptr) {
-      mask_slot = static_cast<unsigned char*>(environment) + kEnvironmentMask;
-      saved_mask = *reinterpret_cast<void**>(mask_slot);
-      *reinterpret_cast<void**>(mask_slot) =
-          const_cast<std::uint64_t*>(&kFullCapabilityMask);
-      std::fprintf(stderr,
-                   "[aerox.agent] lent capabilities: closure=%p env=%p "
-                   "mask %p -> %#llx\n",
-                   closure, environment, saved_mask,
-                   static_cast<unsigned long long>(kFullCapabilityMask));
-    }
+  // closure = *(TValue*)(top - 16); TValue is 16 bytes with the value first.
+  const std::uintptr_t stack_top = *reinterpret_cast<std::uintptr_t*>(
+      static_cast<unsigned char*>(thread) + kLuaStateTop);
+  if (stack_top >= kTValueSize) {
+    closure = *reinterpret_cast<void**>(stack_top - kTValueSize);
+  }
+  if (closure != nullptr) {
+    environment = *reinterpret_cast<void**>(
+        static_cast<unsigned char*>(closure) + kClosureEnvironment);
+  }
+  if (environment != nullptr) {
+    mask_slot = static_cast<unsigned char*>(environment) + kEnvironmentMask;
+    saved_mask = *reinterpret_cast<void**>(mask_slot);
+    std::fprintf(stderr,
+                 "[aerox.agent] capabilities: closure=%p env=%p mask=%p "
+                 "(was %#llx)\n",
+                 closure, environment, saved_mask,
+                 static_cast<unsigned long long>(
+                     reinterpret_cast<std::uintptr_t>(saved_mask) & 0xffff));
+    *reinterpret_cast<void**>(mask_slot) = &g_full_capability_mask;
   }
 
   int status = resume(thread, lua_state, 0);
