@@ -44,6 +44,7 @@
 #include <jni.h>
 #include <SDL3/SDL_video.h>
 
+#include "agent/aerox_agent.h"
 #include "compat/bionic_abi_exports.h"
 #include "compat/bionic_prctl_runtime.h"
 #include "compat/bionic_pthread_create_runtime.h"
@@ -5875,6 +5876,20 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
     g_mocktail_abort_libroblox_base = base_addr;
     std::cout << "  [compat] skipped all fixed-offset post-JNI patches\n"
               << std::flush;
+  }
+
+  // AeroX agent: hook Luau once the Roblox image is live and JNI_OnLoad has
+  // completed, while no Lua thread can be running yet.
+  if (!is_headless && !IsDisabled("AEROX_DISABLE_AGENT")) {
+    if (aerox::agent::Start(build_id_result.build_id, g_libroblox_base)) {
+      std::cout << "  [aerox.agent] Luau hook armed for build "
+                << build_id_result.build_id << '\n'
+                << std::flush;
+    } else {
+      std::cout << "  [aerox.agent] no agent layout for build "
+                << build_id_result.build_id << '\n'
+                << std::flush;
+    }
   }
 
   // Restore the pseudo-JNI table if JNI_OnLoad replaced it.
