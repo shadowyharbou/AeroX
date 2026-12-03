@@ -1,0 +1,22 @@
+name: build-deb
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deb:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Debian package
+        run: |
+          chmod +x scripts/ci_build_deb.sh
+          scripts/ci_build_deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aerox-deb
+          path: dist/*.deb
