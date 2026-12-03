@@ -132,6 +132,7 @@ writefile = function(p, d)
   __fs.files[p] = d
   __fs.writes[p] = d
   __fs.dels[p] = nil
+  __flush_now()
 end
 appendfile = function(p, d)
   p = __norm(p)
@@ -139,6 +140,7 @@ appendfile = function(p, d)
   if __fs.files[p] == nil then error("aerox: no such file: " .. p, 2) end
   __fs.files[p] = __fs.files[p] .. tostring(d)
   __fs.writes[p] = __fs.files[p]
+  __flush_now()
 end
 readfile = function(p)
   p = __norm(p)
@@ -153,12 +155,14 @@ makefolder = function(p)
   if not __parent_exists(p) then error("aerox: parent folder does not exist", 2) end
   __fs.dirs[p] = true
   __fs.mks[p] = true
+  __flush_now()
 end
 delfile = function(p)
   p = __norm(p)
   __fs.files[p] = nil
   __fs.writes[p] = nil
   __fs.dels[p] = true
+  __flush_now()
 end
 delfolder = function(p)
   p = __norm(p)
@@ -201,10 +205,10 @@ getfilesize = function(p)
 end
 getcustomasset = function(p) error("aerox: getcustomasset needs the host", 2) end
 
-local function __flush()
+local function __flush_now()
   local parts = {}
-  for path, data in pairs(__fs.writes) do
-    parts[#parts + 1] = "w" .. #path .. "\31" .. path .. #data .. "\31" .. data
+  for path in pairs(__fs.writes) do
+    parts[#parts + 1] = "w" .. #path .. "\31" .. path .. #__fs.writes[path] .. "\31" .. __fs.writes[path]
   end
   for path in pairs(__fs.dels) do
     parts[#parts + 1] = "d" .. #path .. "\31" .. path .. "0\31"
@@ -216,12 +220,13 @@ local function __flush()
     parts[#parts + 1] = "r" .. #path .. "\31" .. path .. "0\31"
   end
   __fs.writes, __fs.dels, __fs.mks, __fs.rms = {}, {}, {}, {}
-  return "\31aerox-flush" .. table.concat(parts)
+  if #parts == 0 then return end
+  coroutine.yield("\31aerox-flush" .. table.concat(parts))
 end
 
 getgenv = function() return _G end
-_G.__aerox_fs_flush = __flush
-makestring = function(s) return tostring(s) end
+_G.__aerox_fs_flush = __flush_now
+makestring = function(s) return tostring(s) end;
 )LUA";
 
   const auto replace_all = [](std::string* text, const std::string& needle,

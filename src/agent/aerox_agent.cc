@@ -323,9 +323,7 @@ std::string WithIdentityPrelude(const std::string& source) {
 // Identity helpers plus the executor API. The API prelude talks to the agent
 // through yields, so it must run unchanged inside the sandbox.
 std::string WithApiPrelude(const std::string& source) {
-  std::string body = aerox::api::Prelude() + source +
-                     "\nif _G.__aerox_fs then _G.__aerox_fs_flush() end\n";
-  return WithIdentityPrelude(body);
+  return WithIdentityPrelude(aerox::api::Prelude() + source);
 }
 
 bool ExecuteSource(void* lua_state, const std::string& source,
