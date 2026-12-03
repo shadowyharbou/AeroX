@@ -76,7 +76,7 @@ jobs:
           set -Eeuo pipefail
           flatpak --user remote-add --if-not-exists flathub \
             https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak --user install --noninteractive --assumeyes bundle AeroX-x86_64.flatpak
+          flatpak --user install --noninteractive --assumeyes ./AeroX-x86_64.flatpak
           flatpak info --user space.bigrat.mocktail
           test -x "$(flatpak info --user --show-location space.bigrat.mocktail)/files/bin/mocktail"
           flatpak uninstall --user --noninteractive --assumeyes space.bigrat.mocktail

@@ -372,6 +372,12 @@ add_executable(mocktail_failure_dialog
 target_link_libraries(mocktail_failure_dialog PRIVATE PkgConfig::LIBADWAITA)
 mocktail_apply_compile_options(mocktail_failure_dialog)
 
+add_executable(aerox_auth_dialog
+  src/ui/aerox_auth_dialog.cc
+)
+target_link_libraries(aerox_auth_dialog PRIVATE PkgConfig::LIBADWAITA)
+mocktail_apply_compile_options(aerox_auth_dialog)
+
 add_executable(mocktail_cookie_helper src/runtime/mocktail_cookie_helper.cc)
 if(LIBSECRET_FOUND)
   target_link_libraries(mocktail_cookie_helper PRIVATE PkgConfig::LIBSECRET)
@@ -681,6 +687,7 @@ install(TARGETS
     mocktail
     mocktail_updater
     mocktail_failure_dialog
+    aerox_auth_dialog
     mocktail_webview_helper
     mocktail_cookie_helper
     mocktail_audio_sdl

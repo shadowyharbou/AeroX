@@ -4,14 +4,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <cerrno>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -113,6 +119,247 @@ mocktail::Status ShutdownPlatformBridges(jnivm::VM* vm) {
   const mocktail::Status playback_status =
       mocktail::audio::ShutdownFmodJniAudioBridge(vm);
   return !voice_status.ok() ? voice_status : playback_status;
+}
+
+bool IsExecutableFile(const std::filesystem::path& path) {
+  std::error_code error;
+  return std::filesystem::is_regular_file(path, error) && !error &&
+         ::access(path.c_str(), X_OK) == 0;
+}
+
+std::string SiblingHelperPath(const char* name) {
+  const char* override_path = std::getenv("AEROX_AUTH_DIALOG");
+  if (override_path != nullptr && override_path[0] != '\0') {
+    return override_path;
+  }
+  std::error_code error;
+  const std::filesystem::path executable =
+      std::filesystem::read_symlink("/proc/self/exe", error);
+  if (error || executable.empty()) {
+    return {};
+  }
+  const std::filesystem::path directory = executable.parent_path();
+  const std::vector<std::filesystem::path> candidates = {
+      directory / name,
+      directory.parent_path() / "lib" / "mocktail" / name,
+      directory.parent_path() / "lib" / "x86_64-linux-gnu" / "mocktail" / name,
+      directory.parent_path() / "libexec" / "mocktail" / name,
+  };
+  for (const std::filesystem::path& candidate : candidates) {
+    if (IsExecutableFile(candidate)) {
+      return candidate.string();
+    }
+  }
+  return {};
+}
+
+// Runs the AeroX account dialog and returns one submitted value. The helper
+// writes "KEY=<value>" or "COOKIE=<value>" on stdout; nothing is logged here.
+bool RunAeroxAuthDialog(const char* mode, const char* error_text,
+                        std::string* value) {
+  const std::string helper = SiblingHelperPath("aerox_auth_dialog");
+  std::error_code exists_error;
+  if (helper.empty() || !std::filesystem::exists(helper, exists_error)) {
+    return false;
+  }
+  int descriptors[2] = {-1, -1};
+  if (::pipe(descriptors) != 0) {
+    return false;
+  }
+  const pid_t child = ::fork();
+  if (child < 0) {
+    ::close(descriptors[0]);
+    ::close(descriptors[1]);
+    return false;
+  }
+  if (child == 0) {
+    ::dup2(descriptors[1], STDOUT_FILENO);
+    ::close(descriptors[0]);
+    ::close(descriptors[1]);
+    std::vector<char*> arguments;
+    arguments.push_back(const_cast<char*>(helper.c_str()));
+    arguments.push_back(const_cast<char*>(mode));
+    if (error_text != nullptr && error_text[0] != '\0') {
+      arguments.push_back(const_cast<char*>("--error"));
+      arguments.push_back(const_cast<char*>(error_text));
+    }
+    arguments.push_back(nullptr);
+    ::execv(helper.c_str(), arguments.data());
+    ::_exit(127);
+  }
+  ::close(descriptors[1]);
+  std::string output;
+  char buffer[4096];
+  while (output.size() < 64U * 1024U) {
+    const ssize_t received = ::read(descriptors[0], buffer, sizeof(buffer));
+    if (received <= 0) {
+      break;
+    }
+    output.append(buffer, static_cast<std::size_t>(received));
+  }
+  ::close(descriptors[0]);
+  int status = 0;
+  while (::waitpid(child, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return false;
+    }
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return false;
+  }
+  const std::size_t newline = output.find('\n');
+  if (newline != std::string::npos) {
+    output.resize(newline);
+  }
+  const char* prefix = std::strcmp(mode, "cookie") == 0 ? "COOKIE=" : "KEY=";
+  const std::size_t prefix_size = std::strlen(prefix);
+  if (output.size() <= prefix_size ||
+      output.compare(0, prefix_size, prefix) != 0) {
+    return false;
+  }
+  *value = output.substr(prefix_size);
+  return !value->empty();
+}
+
+std::filesystem::path AeroxLicensePath(
+    const mocktail::runtime::RuntimePaths& paths) {
+  const char* override_path = std::getenv("AEROX_LICENSE_FILE");
+  if (override_path != nullptr && override_path[0] != '\0') {
+    return std::filesystem::path(override_path);
+  }
+  return paths.config_root() / "aerox.license";
+}
+
+bool ReadLicenseKey(const std::filesystem::path& path, std::string* key) {
+  std::error_code error;
+  if (!std::filesystem::exists(path, error) || error) {
+    return false;
+  }
+  std::ifstream input(path);
+  if (!input) {
+    return false;
+  }
+  std::getline(input, *key);
+  return !key->empty();
+}
+
+bool WriteLicenseKey(const std::filesystem::path& path,
+                     const std::string& key) {
+  std::error_code error;
+  mocktail::runtime::RuntimePaths::EnsureDirectory(path.parent_path(), &error);
+  if (error) {
+    return false;
+  }
+  const int descriptor = ::open(path.c_str(),
+                                O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (descriptor < 0) {
+    return false;
+  }
+  const std::string line = key + "\n";
+  std::size_t offset = 0;
+  while (offset < line.size()) {
+    const ssize_t written =
+        ::write(descriptor, line.data() + offset, line.size() - offset);
+    if (written <= 0) {
+      ::close(descriptor);
+      return false;
+    }
+    offset += static_cast<std::size_t>(written);
+  }
+  ::close(descriptor);
+  return true;
+}
+
+// AeroX license gate. The key is stored locally (0600) and re-used on later
+// launches; server-side subscription validation plugs into the same file once
+// the license API is deployed.
+bool EnsureAeroxLicense(const mocktail::runtime::RuntimePaths& paths) {
+  const char* skip = std::getenv("AEROX_SKIP_LICENSE");
+  if (skip != nullptr && std::strcmp(skip, "1") == 0) {
+    return true;
+  }
+  const std::filesystem::path license_path = AeroxLicensePath(paths);
+  std::string key;
+  if (ReadLicenseKey(license_path, &key)) {
+    return true;
+  }
+  const char* error_text = nullptr;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    key.clear();
+    if (!RunAeroxAuthDialog("key", error_text, &key)) {
+      std::cerr << "[aerox] license gate closed without a key\n";
+      return false;
+    }
+    if (key.size() < 8) {
+      error_text = "That key looks too short. Check it and try again.";
+      continue;
+    }
+    if (!WriteLicenseKey(license_path, key)) {
+      std::cerr << "[aerox] cannot persist the license key at "
+                << license_path << '\n';
+      return false;
+    }
+    std::cout << "  [aerox] license key accepted\n";
+    return true;
+  }
+  return false;
+}
+
+// AeroX cookie sign-in: the .ROBLOSECURITY value is validated directly
+// against Roblox on this machine, then stored in the private cookie file.
+// It is never sent to AeroX infrastructure.
+void PromptForAeroxCookieSignIn(
+    const mocktail::runtime::ProcessEnvironment& environment,
+    const mocktail::runtime::RuntimePaths& paths,
+    mocktail::services::AuthService& auth_service,
+    const std::shared_ptr<mocktail::services::HttpClient>& http_client,
+    mocktail::runtime::AuthRuntimeComposition* composition) {
+  if (composition == nullptr ||
+      composition->status != mocktail::runtime::AuthRuntimeStatus::kGuest) {
+    return;
+  }
+  const char* disabled = std::getenv("AEROX_COOKIE_LOGIN");
+  if (disabled != nullptr && std::strcmp(disabled, "0") == 0) {
+    return;
+  }
+  const char* error_text = nullptr;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    std::string cookie;
+    if (!RunAeroxAuthDialog("cookie", error_text, &cookie)) {
+      std::cout << "  [aerox] cookie sign-in cancelled; continuing as guest\n";
+      return;
+    }
+    const mocktail::services::AuthCookieValidation validation =
+        auth_service.ValidateCookie(cookie);
+    if (validation.status ==
+        mocktail::services::AuthCookieStatus::kValid) {
+      if (!mocktail::runtime::PersistRobloxCookie(paths.cookie_file(),
+                                                  cookie)) {
+        error_text = "Could not save the cookie on this machine.";
+        continue;
+      }
+      mocktail::runtime::AuthRuntimeComposition new_composition =
+          mocktail::runtime::ComposeAuthRuntime(environment, paths,
+                                                auth_service, http_client);
+      if (new_composition.status ==
+          mocktail::runtime::AuthRuntimeStatus::kAuthenticated) {
+        *composition = std::move(new_composition);
+        std::cout << "  [aerox] cookie accepted; launching signed-in session\n";
+      } else {
+        error_text = "Cookie expired! get a new one";
+        continue;
+      }
+      return;
+    }
+    if (validation.status ==
+        mocktail::services::AuthCookieStatus::kUnavailable) {
+      error_text =
+          "Could not reach Roblox. Check the connection and try again.";
+    } else {
+      error_text = "Cookie expired! get a new one";
+    }
+  }
+  std::cerr << "[aerox] cookie sign-in abandoned after three attempts\n";
 }
 
 void PromptFirstLaunchSignIn(
@@ -291,6 +538,13 @@ int main(int argc, char* argv[]) {
                         MOCKTAIL_DEFAULT_COMPATIBILITY_MANIFEST));
   const mocktail::runtime::RuntimePaths paths =
       mocktail::runtime::RuntimePaths::FromEnvironment(environment);
+  if (command_line.options.mode == mocktail::runtime::CommandMode::kRun &&
+      command_line.options.window_mode !=
+          mocktail::runtime::WindowMode::kHeadless &&
+      !EnsureAeroxLicense(paths)) {
+    std::cerr << "[aerox] a license key is required to start AeroX\n";
+    return EXIT_FAILURE;
+  }
   if (command_line.options.force_run_latest) {
     std::cerr << "[runtime] WARNING: latest Roblox will run once without "
                  "approval and will not become the active payload\n";
@@ -968,6 +1222,8 @@ int main(int argc, char* argv[]) {
     if (!external_launch_request.has_value() &&
         command_line.options.window_mode !=
             mocktail::runtime::WindowMode::kHeadless) {
+      PromptForAeroxCookieSignIn(environment, paths, auth_service, http_client,
+                                 &composition);
       PromptFirstLaunchSignIn(environment, paths, auth_service, http_client,
                               &composition);
     }
