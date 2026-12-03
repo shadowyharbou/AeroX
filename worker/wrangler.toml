@@ -4,8 +4,8 @@ compatibility_date = "2026-12-03"
 
 [[kv_namespaces]]
 binding = "LICENSES"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
-preview_id = "REPLACE_WITH_KV_PREVIEW_NAMESPACE_ID"
+id = "9ba0ad6d55354704b5fec6a2b8c9b627"
+preview_id = "2ba0aa33aa4f4bc596d73dd5618a1e3c"
 
 [[durable_objects.bindings]]
 name = "LICENSE_BINDINGS"
