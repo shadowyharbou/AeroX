@@ -1,13 +1,11 @@
 // Executor API prelude and flush handling.
 //
 // The client exposes no Lua C API, so the functions are installed in Lua, the
-// same way the reference executor does it. Reads come from a snapshot baked
-// into the prelude; writes are collected and flushed in one yield, which the
-// agent applies through the C++ sandbox. The Lua side never decides what a
-// path means -- only the sandbox does.
+// same way the reference executor does it. Reads come from a workspace
+// snapshot baked into the prelude; writes are collected and yielded to the
+// agent, which applies them through the C++ sandbox. The Lua side never
+// decides what a path means -- only the sandbox does.
 #include "agent/aerox_api.h"
-
-#include <sys/stat.h>
 
 #include <cctype>
 #include <cstdio>
@@ -23,6 +21,11 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char kFlushMarker[] = "\x1f" "aerox-flush";
+constexpr char kCompileMarker[] = "\x1f" "aerox-compile";
+
+// Workspace snapshot, capped so a large workspace cannot blow up the chunk.
+constexpr std::size_t kSnapshotFileLimit = 512U * 1024U;
+constexpr std::size_t kSnapshotTotalLimit = 4U * 1024U * 1024U;
 
 std::string LuaQuote(const std::string& value) {
   std::string out;
@@ -38,7 +41,7 @@ std::string LuaQuote(const std::string& value) {
       default:
         if (character < 0x20 || character == 0x7f) {
           char buffer[8];
-          std::snprintf(buffer, sizeof(buffer), "\\%d", character);
+          std::snprintf(buffer, sizeof(buffer), "\\%03d", character);
           out += buffer;
         } else {
           out.push_back(static_cast<char>(character));
@@ -49,10 +52,6 @@ std::string LuaQuote(const std::string& value) {
   return out;
 }
 
-// Workspace snapshot, capped so a large workspace cannot blow up the chunk.
-constexpr std::size_t kSnapshotFileLimit = 512U * 1024U;
-constexpr std::size_t kSnapshotTotalLimit = 4U * 1024U * 1024U;
-
 void WalkSnapshot(const fs::path& root, std::string* files, std::string* dirs,
                   std::size_t* total) {
   std::error_code ec;
@@ -60,8 +59,7 @@ void WalkSnapshot(const fs::path& root, std::string* files, std::string* dirs,
        it.increment(ec)) {
     if (ec) break;
     const fs::path path = it->path();
-    const std::string relative =
-        fs::relative(path, root, ec).generic_string();
+    const std::string relative = fs::relative(path, root, ec).generic_string();
     if (ec || relative.empty()) continue;
     if (it->is_directory(ec)) {
       if (!dirs->empty()) *dirs += ',';
@@ -82,18 +80,7 @@ void WalkSnapshot(const fs::path& root, std::string* files, std::string* dirs,
   }
 }
 
-}  // namespace
-
-std::string Prelude() {
-  std::string files;
-  std::string dirs;
-  std::size_t total = 0;
-  const std::string& root = agent::WorkspaceRoot();
-  if (!root.empty()) {
-    WalkSnapshot(root, &files, &dirs, &total);
-  }
-
-  std::string source = R"LUA(
+constexpr char kPreludeTemplate[] = R"LUA(
 local __fs = _G.__aerox_fs
 if type(__fs) ~= "table" then
   __fs = { files = {}, dirs = {}, writes = {}, dels = {}, mks = {}, rms = {}, root = %ROOT% }
@@ -125,10 +112,12 @@ local function __parent_exists(p)
   return __has_dir(parent)
 end
 
+-- Writes are handed to the agent right away. The value a yield returns is
+-- discarded: the script must never see a protocol marker.
 local function __flush_now()
   local parts = {}
-  for path in pairs(__fs.writes) do
-    parts[#parts + 1] = "w" .. #path .. "\31" .. path .. #__fs.writes[path] .. "\31" .. __fs.writes[path]
+  for path, data in pairs(__fs.writes) do
+    parts[#parts + 1] = "w" .. #path .. "\31" .. path .. #data .. "\31" .. data
   end
   for path in pairs(__fs.dels) do
     parts[#parts + 1] = "d" .. #path .. "\31" .. path .. "0\31"
@@ -141,7 +130,7 @@ local function __flush_now()
   end
   __fs.writes, __fs.dels, __fs.mks, __fs.rms = {}, {}, {}, {}
   if #parts == 0 then return end
-  coroutine.yield("\31aerox-flush" .. table.concat(parts))
+  do local _ = coroutine.yield("\31aerox-flush" .. table.concat(parts)) end
 end
 
 writefile = function(p, d)
@@ -200,6 +189,7 @@ delfolder = function(p)
       __fs.rms[k] = true
     end
   end
+  __flush_now()
 end
 listfiles = function(p)
   p = __norm(p)
@@ -243,6 +233,16 @@ movefile = function(a, b)
   __flush_now()
 end
 renamefile = movefile
+getcustomasset = function(p) error("aerox: getcustomasset needs the host", 2) end
+
+-- The client disabled its own loadstring. The agent compiles with the
+-- in-process Luau compiler and hands the closure back as this yield's value.
+__aerox_loadstring = function(source, chunkname)
+  local fn = coroutine.yield("\31aerox-compile" .. tostring(source) .. "\31" .. tostring(chunkname or ""))
+  if type(fn) == "function" then return fn end
+  return nil, tostring(fn or "aerox: compile failed")
+end
+loadstring = function(source, chunkname) return __aerox_loadstring(source, chunkname) end
 loadfile = function(p, chunkname)
   local source = readfile(p)
   local fn, err = __aerox_loadstring(source, chunkname or "@" .. __norm(p))
@@ -254,27 +254,24 @@ dofile = function(p)
   if not fn then error(err, 2) end
   return fn()
 end
-getcustomasset = function(p) error("aerox: getcustomasset needs the host", 2) end
 
-__aerox_loadstring = function(source, chunkname)
-  local compiled = coroutine.yield("\31aerox-compile" .. #tostring(source) .. "\31" .. tostring(source) .. #tostring(chunkname or "") .. "\31" .. tostring(chunkname or ""))
-  if compiled == nil then return nil, "aerox: compile failed" end
-  if compiled:sub(1, 2) == "!!" then return nil, compiled:sub(3) end
-  local fn = coroutine.yield("\31aerox-run" .. #compiled .. "\31" .. compiled)
-  if fn == nil then return nil, "aerox: compile failed" end
-  if fn:sub(1, 2) == "!!" then return nil, fn:sub(3) end
-  return fn
-end
-loadstring = function(source, chunkname) return __aerox_loadstring(source, chunkname) end
+getgenv = function() return _G end
 identifyexecutor = function() return "AeroX", "AeroX" end
 getexecutorname = identifyexecutor
-is_sirhurt_closure = function() return false end
-secure_load = nil
-getgenv = function() return _G end
-_G.__aerox_fs_flush = __flush_now
-makestring = function(s) return tostring(s) end;
 )LUA";
 
+}  // namespace
+
+std::string Prelude() {
+  std::string files;
+  std::string dirs;
+  std::size_t total = 0;
+  const std::string& root = agent::WorkspaceRoot();
+  if (!root.empty()) {
+    WalkSnapshot(root, &files, &dirs, &total);
+  }
+
+  std::string source = kPreludeTemplate;
   const auto replace_all = [](std::string* text, const std::string& needle,
                               const std::string& value) {
     std::size_t position = 0;
@@ -292,6 +289,15 @@ makestring = function(s) return tostring(s) end;
 bool IsFlushMarker(const std::string& value) {
   return value.size() >= sizeof(kFlushMarker) - 1 &&
          value.compare(0, sizeof(kFlushMarker) - 1, kFlushMarker) == 0;
+}
+
+bool IsCompileMarker(const std::string& value) {
+  return value.size() >= sizeof(kCompileMarker) - 1 &&
+         value.compare(0, sizeof(kCompileMarker) - 1, kCompileMarker) == 0;
+}
+
+std::string CompilePayload(const std::string& value) {
+  return value.substr(sizeof(kCompileMarker) - 1);
 }
 
 std::string ApplyFlush(const std::string& payload) {

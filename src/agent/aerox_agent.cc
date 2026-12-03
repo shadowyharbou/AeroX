@@ -422,20 +422,37 @@ bool ExecuteSource(void* lua_state, const std::string& source,
     int passed = 0;
     std::size_t length = 0;
     const char* yielded = tostring(thread, -1, &length);
-    if (yielded != nullptr && length > 6) {
-      const std::string value(yielded, length);
+    // Copy before touching the stack: the TValue is about to be popped.
+    const std::string value =
+        yielded != nullptr ? std::string(yielded, length) : std::string();
+    // The yielded value sits at the thread's stack top. Pop it before resuming:
+    // Luau would otherwise hand it back to the script as the result of its
+    // coroutine.yield, and a flush marker would surface in the script.
+    if (!value.empty()) {
+      const std::uintptr_t top = *reinterpret_cast<std::uintptr_t*>(
+          static_cast<unsigned char*>(thread) + kLuaStateTop);
+      if (top > kTValueSize) {
+        *reinterpret_cast<std::uintptr_t*>(
+            static_cast<unsigned char*>(thread) + kLuaStateTop) =
+            top - kTValueSize;
+      }
+    }
+    if (value.size() > 6) {
       if (aerox::api::IsFlushMarker(value)) {
         const std::string failure = aerox::api::ApplyFlush(value.substr(12));
         if (!failure.empty()) {
           std::fprintf(stderr, "[aerox.agent] flush failed: %s\n",
                        failure.c_str());
         }
-      } else if (value.compare(0, 15, "\x1f" "aerox-compile") == 0) {
-        // The client disabled its own loadstring. Compile the source with the
-        // in-process Luau compiler and load the closure onto the suspended
-        // thread; resuming with nargs=1 hands it back as the value the
-        // script's coroutine.yield returns.
-        const std::string source = value.substr(15);
+      } else if (aerox::api::IsCompileMarker(value)) {
+        // The client disabled its own loadstring. Compile the tail of the
+        // payload (source, then chunkname) with the in-process Luau compiler
+        // and load the closure onto the suspended thread; resuming with one
+        // value hands it back as the result of the script's yield.
+        const std::string payload = aerox::api::CompilePayload(value);
+        const std::size_t separator = payload.find('\x1f');
+        const std::string source =
+            separator == std::string::npos ? payload : payload.substr(0, separator);
         const aerox::luau::CompileResult compiled =
             aerox::luau::CompileToWireBytecode(source, "=aerox-loadstring");
         if (compiled &&

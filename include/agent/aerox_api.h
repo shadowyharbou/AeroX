@@ -13,6 +13,12 @@ std::string Prelude();
 // True when a yielded value is the flush marker from the prelude.
 bool IsFlushMarker(const std::string& value);
 
+// True when a yielded value asks the agent to compile a chunk.
+bool IsCompileMarker(const std::string& value);
+
+// Returns the source/chunkname payload that follows the compile marker.
+std::string CompilePayload(const std::string& value);
+
 // Applies the writes carried by a flush marker. Returns an error string, or
 // empty on success.
 std::string ApplyFlush(const std::string& payload);
