@@ -1,31 +1,30 @@
 #!/usr/bin/env python3
-"""Send a Luau source string to the AeroX in-game agent over its unix socket.
+"""Talk to the AeroX in-game agent: run scripts or dump client memory.
 
-    tools/aerox_exec.py ~/.var/app/space.bigrat.mocktail/data/aerox/agent.sock 'return 42'
+    aerox_exec.py <socket> run       '<source>'
+    aerox_exec.py <socket> info
+    aerox_exec.py <socket> dump      <address-hex> <length>
 """
 import socket
 import struct
 import sys
 
+KIND_RUN = 1
+KIND_DUMP = 3
+KIND_INFO = 4
 
-def main() -> int:
-    if len(sys.argv) < 3:
-        print(__doc__.strip(), file=sys.stderr)
-        return 2
-    path, source = sys.argv[1], sys.argv[2]
-    body = bytes([1]) + struct.pack("<I", 1) + source.encode("utf-8")
 
+def call(path, kind, payload=b""):
+    body = bytes([kind]) + struct.pack("<I", 1) + payload
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    connection.settimeout(35)
+    connection.settimeout(40)
     connection.connect(path)
     connection.sendall(struct.pack("<I", len(body)) + body)
-
     header = b""
     while len(header) < 4:
         chunk = connection.recv(4 - len(header))
         if not chunk:
-            print("agent closed the connection", file=sys.stderr)
-            return 1
+            raise SystemExit("agent closed the connection")
         header += chunk
     (length,) = struct.unpack("<I", header)
     data = b""
@@ -35,12 +34,30 @@ def main() -> int:
             break
         data += chunk
     connection.close()
-    if len(data) < 5:
-        print("short response", file=sys.stderr)
-        return 1
-    status, = struct.unpack("<B", data[:1])
-    payload = data[5:].decode("utf-8", "replace")
-    print(payload)
+    return data[0], data[5:]
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    path, command = sys.argv[1], sys.argv[2]
+    if command == "run":
+        status, payload = call(path, KIND_RUN, sys.argv[3].encode())
+    elif command == "info":
+        status, payload = call(path, KIND_INFO)
+    elif command == "dump":
+        address = int(sys.argv[3], 16)
+        length = int(sys.argv[4], 0)
+        status, payload = call(path, KIND_DUMP,
+                               struct.pack("<QI", address, length))
+        if status == 0:
+            sys.stdout.buffer.write(payload)
+            return 0
+    else:
+        print("unknown command", file=sys.stderr)
+        return 2
+    print(payload.decode("utf-8", "replace"))
     return 0 if status == 0 else 1
 
 

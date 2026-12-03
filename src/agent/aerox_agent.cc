@@ -451,7 +451,37 @@ void HandleConnection(int descriptor) {
 
   std::uint8_t status = 1;
   std::string payload = "unsupported request";
-  if (kind == 1) {
+  if (kind == 4) {
+    // Diagnostics: report the addresses the agent has learned.
+    char report[256];
+    std::snprintf(report, sizeof(report),
+                  "base=%p resume=%p global=%p main_thread=%p layout=%s",
+                  reinterpret_cast<void*>(g_state.base),
+                  reinterpret_cast<void*>(g_state.resume_address),
+                  g_state.global_state, g_state.main_thread,
+                  g_state.layout != nullptr ? g_state.layout->build_id : "none");
+    payload = report;
+    status = 0;
+  } else if (kind == 3) {
+    // Diagnostics: dump a range of the client's address space. Request body
+    // carries u64 address + u32 length after the id.
+    if (body.size() < 5 + 12) {
+      payload = "short dump request";
+    } else {
+      std::uint64_t address = 0;
+      std::uint32_t dump_length = 0;
+      std::memcpy(&address, body.data() + 5, sizeof(address));
+      std::memcpy(&dump_length, body.data() + 13, sizeof(dump_length));
+      if (dump_length > 64U * 1024U) dump_length = 64U * 1024U;
+      const void* source_pointer = reinterpret_cast<const void*>(address);
+      if (!IsMapped(source_pointer)) {
+        payload = "address not mapped";
+      } else {
+        payload.assign(static_cast<const char*>(source_pointer), dump_length);
+        status = 0;
+      }
+    }
+  } else if (kind == 1) {
     auto request = std::make_shared<ScriptRequest>();
     request->id = id;
     request->source = std::move(source);
