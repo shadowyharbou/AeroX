@@ -38,7 +38,9 @@ constexpr int kSelftestResumeCount = 20;
 constexpr std::size_t kLuaStateGlobal = 0x68;
 constexpr std::size_t kLuaStateTop = 0x80;
 constexpr std::size_t kClosureEnvironment = 0x18;
-constexpr std::size_t kEnvironmentMask = 0x70;
+constexpr std::size_t kEnvironmentMask = 0x28;
+// Shared fallback mask for ordinary scripts (0x7203a40 in 2.748).
+constexpr std::size_t kDefaultMaskOffset = 0x7203a40;
 constexpr std::size_t kTValueSize = 16;
 
 
@@ -350,40 +352,58 @@ bool ExecuteSource(void* lua_state, const std::string& source,
     return false;
   }
 
-  // The game checks capabilities on the closure's environment, not on the
-  // thread: the mask is [[closure + 0x18] + 0x70]. A fresh thread starts with
-  // no frame of its own and, once it runs, with a weak inherited mask. Lend
-  // the full mask to the chunk's own environment and, on every preresume, to
-  // whatever frames the VM is about to run.
-  void* chunk_environment = nullptr;
-  void* saved_mask = nullptr;
-  void* mask_slot = nullptr;
-  const std::uintptr_t stack_top = *reinterpret_cast<std::uintptr_t*>(
-      static_cast<unsigned char*>(thread) + kLuaStateTop);
-  if (stack_top >= kTValueSize) {
-    void* closure = *reinterpret_cast<void**>(stack_top - kTValueSize);
-    if (closure != nullptr && IsMapped(closure)) {
-      chunk_environment = *reinterpret_cast<void**>(
-          static_cast<unsigned char*>(closure) + kClosureEnvironment);
-    }
-  }
+  // Capability mask resolution, read off the client itself:
+  //   0x22d2e44 walks frames from L->ci (0x58) down to L->top (0x20);
+  //   a frame whose function has tag 7 is a closure, its +0x18 is the
+  //   environment, and the mask is that environment's +0x28. When the mask
+  //   is null the client falls back to the default at base+0x7203a40.
+  // The default table is shared by every ordinary game script, so lending it
+  // the full set is what opens Players and Camera for a foreign thread.
   const char* caps_off = std::getenv("AEROX_AGENT_NO_CAPS");
   const bool lend_caps = !(caps_off != nullptr && caps_off[0] == '1');
+
+  void* default_mask_slot = nullptr;
+  std::uint64_t saved_default_mask = 0;
+  void* chunk_environment = nullptr;
+  std::uint64_t saved_environment_mask = 0;
+  bool environment_lent = false;
+
+  if (lend_caps) {
+    void** default_slot = reinterpret_cast<void**>(
+        static_cast<unsigned char*>(reinterpret_cast<void*>(g_state.base)) +
+        kDefaultMaskOffset);
+    if (IsMapped(default_slot)) {
+      default_mask_slot = default_slot;
+      std::memcpy(&saved_default_mask, default_slot, sizeof(saved_default_mask));
+      *default_slot = &g_full_capability_mask;
+    }
+
+    // The chunk's own environment, when the load path handed us one.
+    const std::uintptr_t stack_top = *reinterpret_cast<std::uintptr_t*>(
+        static_cast<unsigned char*>(thread) + kLuaStateTop);
+    if (stack_top >= kTValueSize) {
+      void* closure = *reinterpret_cast<void**>(stack_top - kTValueSize);
+      if (closure != nullptr && IsMapped(closure)) {
+        chunk_environment = *reinterpret_cast<void**>(
+            static_cast<unsigned char*>(closure) + kClosureEnvironment);
+      }
+    }
+    if (chunk_environment != nullptr && IsMapped(chunk_environment)) {
+      void** slot = reinterpret_cast<void**>(
+          static_cast<unsigned char*>(chunk_environment) + kEnvironmentMask);
+      if (IsMapped(slot)) {
+        std::memcpy(&saved_environment_mask, slot,
+                    sizeof(saved_environment_mask));
+        *slot = &g_full_capability_mask;
+        environment_lent = true;
+      }
+    }
+  }
   if (TraceCapabilities()) {
-    std::fprintf(stderr, "[aerox.agent] chunk env=%p (lend=%d)\n",
-                 chunk_environment, lend_caps ? 1 : 0);
-  }
-  if (lend_caps && chunk_environment != nullptr &&
-      IsMapped(chunk_environment)) {
-    mask_slot = static_cast<unsigned char*>(chunk_environment) +
-                kEnvironmentMask;
-    saved_mask = *reinterpret_cast<void**>(mask_slot);
-    *reinterpret_cast<void**>(mask_slot) = &g_full_capability_mask;
-  }
-  if (TraceCapabilities() && mask_slot != nullptr) {
     std::fprintf(stderr,
-                 "[aerox.agent] lent mask at %p (was %p)\n", mask_slot,
-                 saved_mask);
+                 "[aerox.agent] caps lend=%d default=%p env=%p(mask lent=%d)\n",
+                 lend_caps ? 1 : 0, default_mask_slot, chunk_environment,
+                 environment_lent ? 1 : 0);
   }
 
   int status = resume(thread, lua_state, 0);
@@ -391,8 +411,14 @@ bool ExecuteSource(void* lua_state, const std::string& source,
     status = resume(thread, nullptr, 0);
   }
 
-  if (mask_slot != nullptr) {
-    *reinterpret_cast<void**>(mask_slot) = saved_mask;
+  if (default_mask_slot != nullptr) {
+    std::memcpy(default_mask_slot, &saved_default_mask,
+                sizeof(saved_default_mask));
+  }
+  if (environment_lent) {
+    std::memcpy(static_cast<unsigned char*>(chunk_environment) +
+                    kEnvironmentMask,
+                &saved_environment_mask, sizeof(saved_environment_mask));
   }
 
   std::size_t length = 0;
