@@ -369,6 +369,10 @@ bool ExecuteSource(void* lua_state, const std::string& source,
   }
   const char* caps_off = std::getenv("AEROX_AGENT_NO_CAPS");
   const bool lend_caps = !(caps_off != nullptr && caps_off[0] == '1');
+  if (TraceCapabilities()) {
+    std::fprintf(stderr, "[aerox.agent] chunk env=%p (lend=%d)\n",
+                 chunk_environment, lend_caps ? 1 : 0);
+  }
   if (lend_caps && chunk_environment != nullptr &&
       IsMapped(chunk_environment)) {
     mask_slot = static_cast<unsigned char*>(chunk_environment) +
@@ -376,10 +380,10 @@ bool ExecuteSource(void* lua_state, const std::string& source,
     saved_mask = *reinterpret_cast<void**>(mask_slot);
     *reinterpret_cast<void**>(mask_slot) = &g_full_capability_mask;
   }
-  if (TraceCapabilities()) {
+  if (TraceCapabilities() && mask_slot != nullptr) {
     std::fprintf(stderr,
-                 "[aerox.agent] capabilities: env=%p mask=%p (was %p)\n",
-                 chunk_environment, mask_slot, saved_mask);
+                 "[aerox.agent] lent mask at %p (was %p)\n", mask_slot,
+                 saved_mask);
   }
 
   int status = resume(thread, lua_state, 0);
