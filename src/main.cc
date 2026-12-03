@@ -11,6 +11,8 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <array>
+#include <random>
 
 #define JSON_NOEXCEPTION 1
 #include <nlohmann/json.hpp>
@@ -224,6 +226,39 @@ bool RunAeroxAuthDialog(const char* mode, const char* error_text,
   return !value->empty();
 }
 
+bool ReadLicenseKey(const std::filesystem::path& path, std::string* key);
+bool WriteLicenseKey(const std::filesystem::path& path, const std::string& key);
+
+std::filesystem::path AeroxInstallIdPath(
+    const mocktail::runtime::RuntimePaths& paths) {
+  const char* override_path = std::getenv("AEROX_INSTALL_ID_FILE");
+  if (override_path != nullptr && override_path[0] != '\0') {
+    return std::filesystem::path(override_path);
+  }
+  return paths.config_root() / "aerox.install-id";
+}
+
+std::string ReadOrCreateAeroxInstallId(
+    const mocktail::runtime::RuntimePaths& paths) {
+  const std::filesystem::path path = AeroxInstallIdPath(paths);
+  std::string value;
+  if (ReadLicenseKey(path, &value) && value.size() >= 32) {
+    return value;
+  }
+  std::array<unsigned char, 24> bytes{};
+  std::random_device random;
+  for (unsigned char& byte : bytes) {
+    byte = static_cast<unsigned char>(random());
+  }
+  static constexpr char hex[] = "0123456789abcdef";
+  value.clear();
+  for (unsigned char byte : bytes) {
+    value.push_back(hex[byte >> 4]);
+    value.push_back(hex[byte & 15]);
+  }
+  return WriteLicenseKey(path, value) ? value : std::string();
+}
+
 std::filesystem::path AeroxLicensePath(
     const mocktail::runtime::RuntimePaths& paths) {
   const char* override_path = std::getenv("AEROX_LICENSE_FILE");
@@ -278,6 +313,7 @@ bool WriteLicenseKey(const std::filesystem::path& path,
 // the license API is deployed.
 bool ValidateAeroxLicenseRemotely(
     const std::string& key,
+    const mocktail::runtime::RuntimePaths& paths,
     const std::shared_ptr<mocktail::services::HttpClient>& http_client) {
   const char* endpoint = std::getenv("AEROX_LICENSE_ENDPOINT");
   if (endpoint == nullptr || endpoint[0] == '\0') {
@@ -285,6 +321,7 @@ bool ValidateAeroxLicenseRemotely(
   }
   nlohmann::json request_body = {
       {"key", key},
+      {"install_id", ReadOrCreateAeroxInstallId(paths)},
       {"product", "aerox"},
       {"build", "2.748"},
   };
@@ -319,7 +356,7 @@ bool EnsureAeroxLicense(
   const std::filesystem::path license_path = AeroxLicensePath(paths);
   std::string key;
   if (ReadLicenseKey(license_path, &key) &&
-      ValidateAeroxLicenseRemotely(key, http_client)) {
+      ValidateAeroxLicenseRemotely(key, paths, http_client)) {
     return true;
   }
   const char* error_text = nullptr;
@@ -333,7 +370,8 @@ bool EnsureAeroxLicense(
       error_text = "That key looks too short. Check it and try again.";
       continue;
     }
-    if (!ValidateAeroxLicenseRemotely(key, http_client)) {
+    if (ReadOrCreateAeroxInstallId(paths).empty() ||
+        !ValidateAeroxLicenseRemotely(key, paths, http_client)) {
       error_text = "That key is inactive or expired.";
       continue;
     }
