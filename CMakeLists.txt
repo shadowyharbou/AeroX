@@ -582,6 +582,19 @@ target_link_libraries(mocktail_bionic_abi_exports PRIVATE
   Threads::Threads
 )
 
+set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LUAU_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/luau EXCLUDE_FROM_ALL)
+
+add_library(aerox_luau STATIC
+  src/agent/aerox_bytecode.cc
+)
+target_include_directories(aerox_luau PUBLIC include)
+target_link_libraries(aerox_luau PUBLIC Luau.Compiler Luau.Ast Luau.Bytecode
+  Luau.Common)
+mocktail_apply_compile_options(aerox_luau)
+
 add_library(mocktail_legacy_runtime STATIC
   src/legacy/legacy_runtime.cc
   src/agent/aerox_agent.cc
@@ -603,6 +616,7 @@ target_link_libraries(mocktail_legacy_runtime PRIVATE
   mocktail_experience_runtime
   mocktail_services
   mocktail_linker
+  aerox_luau
   mocktail_bionic_abi_exports
   libc_shim
   mocktail_window
