@@ -425,6 +425,34 @@ bool Rewrite(const std::vector<std::uint8_t>& blob,
   return true;
 }
 
+// The client's luau_load switches format by size: below 0x118 bytes the blob
+// is read as bare bytecode, at or above it the blob must be a signed
+// container. The signature Roblox checks is payload-independent, so the
+// wrapper below passes for any bytecode.
+void WrapForClient(std::vector<std::uint8_t>* blob) {
+  constexpr std::size_t kRawLimit = 0x118;
+  if (blob->size() < kRawLimit) {
+    return;
+  }
+  // pad[0..3] ^ pad[8..11] == 0x946ac432; the middle stays zero.
+  const std::uint32_t pad_word = 0x946ac432U;
+  for (int index = 0; index < 4; ++index) {
+    blob->push_back(static_cast<std::uint8_t>((pad_word >> (index * 8)) & 0xff));
+  }
+  blob->insert(blob->end(), 12, 0);
+  const std::size_t footer = blob->size();
+  blob->insert(blob->end(), 0x18, 0);
+  (*blob)[footer + 0] = 0x32;
+  (*blob)[footer + 1] = 0xc4;
+  (*blob)[footer + 2] = 0x6a;
+  (*blob)[footer + 3] = 0x01;
+  const std::uint32_t signature = 0x016ac432U ^ 0x74171870U;
+  for (int index = 0; index < 4; ++index) {
+    (*blob)[footer + 0x10 + index] =
+        static_cast<std::uint8_t>((signature >> (index * 8)) & 0xff);
+  }
+}
+
 }  // namespace
 
 CompileResult CompileToWireBytecode(const std::string& source,
@@ -447,6 +475,7 @@ CompileResult CompileToWireBytecode(const std::string& source,
   if (!Rewrite(blob, &rewritten, &error)) {
     return {{}, std::move(error)};
   }
+  WrapForClient(&rewritten);
   (void)chunk_name;
   return {std::move(rewritten), {}};
 }

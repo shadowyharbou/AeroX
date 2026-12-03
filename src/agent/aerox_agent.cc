@@ -5,21 +5,32 @@
 #include "agent/aerox_agent.h"
 
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include "agent/aerox_bytecode.h"
 
 namespace aerox::agent {
 namespace {
 
 constexpr std::size_t kPrologueBytes = 16;
-constexpr int kSelftestResumeCount = 120;
+constexpr int kSelftestResumeCount = 20;
 
 // Offsets are relative to the mapped ELF image base for each supported
 // payload. Every entry is validated against the expected entry bytes before
@@ -45,6 +56,7 @@ constexpr BuildLayout kLayouts[] = {
 struct AgentState {
   std::mutex mutex;
   const BuildLayout* layout = nullptr;
+  std::uintptr_t base = 0;
   std::uintptr_t resume_address = 0;
   void* global_state = nullptr;
   void* main_thread = nullptr;
@@ -52,8 +64,20 @@ struct AgentState {
   bool selftest_done = false;
 };
 
+struct ScriptRequest {
+  std::uint32_t id = 0;
+  std::string source;
+  bool done = false;
+  bool ok = false;
+  std::string result;
+  std::condition_variable condition;
+};
+
 AgentState g_state;
 std::atomic<bool> g_started{false};
+std::mutex g_queue_mutex;
+std::deque<std::shared_ptr<ScriptRequest>> g_queue;
+std::atomic<int> g_socket_fd{-1};
 
 // C linkage: the naked entry stub references these by name.
 extern "C" {
@@ -69,14 +93,19 @@ void* AllocateExecutable(std::size_t size) {
   return memory == MAP_FAILED ? nullptr : memory;
 }
 
+// Writes an absolute jump (movabs r11, target; jmp r11). A rel32 jump is not
+// safe here: the Roblox image and the host executable can sit further apart
+// than 2 GiB.
 void WriteJump(void* at, void* target, std::size_t length) {
   unsigned char* bytes = static_cast<unsigned char*>(at);
-  const std::ptrdiff_t delta =
-      static_cast<unsigned char*>(target) - (bytes + 5);
-  bytes[0] = 0xe9;
-  const std::int32_t relative = static_cast<std::int32_t>(delta);
-  std::memcpy(bytes + 1, &relative, sizeof(relative));
-  for (std::size_t index = 5; index < length; ++index) {
+  const std::uint64_t address = reinterpret_cast<std::uint64_t>(target);
+  bytes[0] = 0x49;
+  bytes[1] = 0xbb;
+  std::memcpy(bytes + 2, &address, sizeof(address));
+  bytes[10] = 0x41;
+  bytes[11] = 0xff;
+  bytes[12] = 0xe3;
+  for (std::size_t index = 13; index < length; ++index) {
     bytes[index] = 0xcc;
   }
   __builtin___clear_cache(reinterpret_cast<char*>(at),
@@ -205,6 +234,218 @@ void RunSelftest(void* lua_state) {
   }
 }
 
+// Runs one source string in a fresh thread of the game's Luau state. Returns
+// true on success with the first returned value rendered as a string.
+bool ExecuteSource(void* lua_state, const std::string& source,
+                   std::string* result, std::string* error) {
+  const BuildLayout& layout = *g_state.layout;
+  const std::uintptr_t base = g_state.base;
+  auto* new_thread = reinterpret_cast<LuaNewThreadFn>(
+      base + layout.lua_newthread);
+  auto* load = reinterpret_cast<LuauLoadFn>(base + layout.luau_load);
+  auto* resume = reinterpret_cast<LuaResumeFn>(g_state.resume_address);
+  auto* tostring =
+      reinterpret_cast<LuaToStringFn>(base + layout.lua_tolstring);
+
+  const aerox::luau::CompileResult compiled =
+      aerox::luau::CompileToWireBytecode(source, "=aerox");
+  if (!compiled) {
+    *error = compiled.error;
+    return false;
+  }
+  void* thread = new_thread(lua_state);
+  if (thread == nullptr) {
+    *error = "lua_newthread failed";
+    return false;
+  }
+  const int load_status = load(thread, "=aerox", 
+                               reinterpret_cast<const char*>(
+                                   compiled.bytecode.data()),
+                               compiled.bytecode.size(), 0);
+  if (load_status != 0) {
+    std::size_t length = 0;
+    const char* message = tostring(thread, -1, &length);
+    *error = message != nullptr ? std::string(message, length)
+                                : "luau_load failed";
+    return false;
+  }
+  int status = resume(thread, lua_state, 0);
+  for (int yields = 0; status == 4 && yields < 10000; ++yields) {
+    status = resume(thread, nullptr, 0);
+  }
+  std::size_t length = 0;
+  const char* value = tostring(thread, -1, &length);
+  if (status == 0) {
+    *result = value != nullptr ? std::string(value, length) : std::string();
+    return true;
+  }
+  *error = value != nullptr ? std::string(value, length)
+                            : ("script failed with status " +
+                               std::to_string(status));
+  return false;
+}
+
+bool ReadFull(int descriptor, void* buffer, std::size_t size) {
+  unsigned char* bytes = static_cast<unsigned char*>(buffer);
+  std::size_t offset = 0;
+  while (offset < size) {
+    const ssize_t received =
+        ::read(descriptor, bytes + offset, size - offset);
+    if (received <= 0) {
+      if (received < 0 && errno == EINTR) continue;
+      return false;
+    }
+    offset += static_cast<std::size_t>(received);
+  }
+  return true;
+}
+
+bool WriteFull(int descriptor, const void* buffer, std::size_t size) {
+  const unsigned char* bytes = static_cast<const unsigned char*>(buffer);
+  std::size_t offset = 0;
+  while (offset < size) {
+    const ssize_t sent = ::write(descriptor, bytes + offset, size - offset);
+    if (sent <= 0) {
+      if (sent < 0 && errno == EINTR) continue;
+      return false;
+    }
+    offset += static_cast<std::size_t>(sent);
+  }
+  return true;
+}
+
+// Request frame: u32 length, then kind (1 = execute), u32 id, source bytes.
+// Response frame: u32 length, then status (0 ok, 1 error), u32 id, payload.
+void HandleConnection(int descriptor) {
+  std::uint32_t length = 0;
+  if (!ReadFull(descriptor, &length, sizeof(length)) || length > 4U << 20U) {
+    return;
+  }
+  std::vector<unsigned char> body(length);
+  if (!ReadFull(descriptor, body.data(), body.size()) || length < 5) {
+    return;
+  }
+  const unsigned char kind = body[0];
+  std::uint32_t id = 0;
+  std::memcpy(&id, body.data() + 1, sizeof(id));
+  std::string source(reinterpret_cast<const char*>(body.data()) + 5,
+                     body.size() - 5);
+
+  std::uint8_t status = 1;
+  std::string payload = "unsupported request";
+  if (kind == 1) {
+    auto request = std::make_shared<ScriptRequest>();
+    request->id = id;
+    request->source = std::move(source);
+    {
+      std::lock_guard<std::mutex> lock(g_queue_mutex);
+      g_queue.push_back(request);
+    }
+    std::unique_lock<std::mutex> lock(g_queue_mutex);
+    if (!request->condition.wait_for(lock, std::chrono::seconds(30),
+                                     [&request] { return request->done; })) {
+      payload = "the game did not resume the Lua state in time";
+    } else if (request->ok) {
+      status = 0;
+      payload = std::move(request->result);
+    } else {
+      payload = std::move(request->result);
+    }
+  }
+  std::uint32_t response_length =
+      static_cast<std::uint32_t>(1 + sizeof(id) + payload.size());
+  std::vector<unsigned char> response(4 + response_length);
+  std::memcpy(response.data(), &response_length, 4);
+  response[4] = status;
+  std::memcpy(response.data() + 5, &id, sizeof(id));
+  std::memcpy(response.data() + 9, payload.data(), payload.size());
+  WriteFull(descriptor, response.data(), response.size());
+}
+
+void SocketLoop(std::string path, int descriptor) {
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (path.size() >= sizeof(address.sun_path)) {
+    std::fprintf(stderr, "[aerox.agent] socket path is too long\n");
+    return;
+  }
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  ::unlink(path.c_str());
+  if (::bind(descriptor, reinterpret_cast<sockaddr*>(&address),
+             sizeof(address)) != 0) {
+    std::fprintf(stderr, "[aerox.agent] bind failed on %s: %s\n",
+                 path.c_str(), std::strerror(errno));
+    return;
+  }
+  ::chmod(path.c_str(), 0600);
+  if (::listen(descriptor, 8) != 0) {
+    std::fprintf(stderr, "[aerox.agent] listen failed: %s\n",
+                 std::strerror(errno));
+    return;
+  }
+  std::fprintf(stderr, "[aerox.agent] listening on %s\n", path.c_str());
+  while (true) {
+    const int connection = ::accept4(descriptor, nullptr, nullptr, SOCK_CLOEXEC);
+    if (connection < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    HandleConnection(connection);
+    ::close(connection);
+  }
+}
+
+std::string SocketPath() {
+  const char* override_path = std::getenv("AEROX_AGENT_SOCKET");
+  if (override_path != nullptr && override_path[0] != '\0') {
+    return override_path;
+  }
+  const char* data_home = std::getenv("XDG_DATA_HOME");
+  std::string directory =
+      data_home != nullptr && data_home[0] != '\0' ? data_home : "";
+  if (directory.empty()) {
+    const char* home = std::getenv("HOME");
+    directory = home != nullptr ? home : "";
+    directory += "/.local/share";
+  }
+  ::mkdir(directory.c_str(), 0700);
+  directory += "/aerox";
+  ::mkdir(directory.c_str(), 0700);
+  return directory + "/agent.sock";
+}
+
+void StartSocket() {
+  const int descriptor =
+      ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (descriptor < 0) {
+    return;
+  }
+  g_socket_fd.store(descriptor);
+  std::thread([descriptor] { SocketLoop(SocketPath(), descriptor); }).detach();
+}
+
+void DrainQueue(void* lua_state) {
+  std::shared_ptr<ScriptRequest> request;
+  {
+    std::lock_guard<std::mutex> lock(g_queue_mutex);
+    if (g_queue.empty()) {
+      return;
+    }
+    request = g_queue.front();
+    g_queue.pop_front();
+  }
+  std::string result;
+  std::string error;
+  const bool ok = ExecuteSource(lua_state, request->source, &result, &error);
+  {
+    std::lock_guard<std::mutex> lock(g_queue_mutex);
+    request->ok = ok;
+    request->result = ok ? std::move(result) : std::move(error);
+    request->done = true;
+  }
+  request->condition.notify_all();
+}
+
 }  // namespace
 
 extern "C" __attribute__((naked, noinline)) void AeroxAgentResumeEntry() {
@@ -271,6 +512,7 @@ int RunPreresume(void* lua_state, void* from, int nargs) {
       return status;
     }
   }
+  DrainQueue(lua_state);
   const bool selftest =
       std::getenv("AEROX_AGENT_SELFTEST") != nullptr && !g_state.selftest_done;
   if (selftest && ++g_state.resume_count >= kSelftestResumeCount) {
@@ -339,6 +581,7 @@ bool Start(const std::string& build_id, std::uintptr_t library_base) {
   {
     std::lock_guard<std::mutex> lock(g_state.mutex);
     g_state.layout = layout;
+    g_state.base = library_base;
     g_state.resume_address = entry;
   }
   WriteJump(reinterpret_cast<void*>(entry),
@@ -346,6 +589,7 @@ bool Start(const std::string& build_id, std::uintptr_t library_base) {
   g_started.store(true, std::memory_order_release);
   std::fprintf(stderr, "[aerox.agent] lua_resume entry hooked at %p\n",
                reinterpret_cast<void*>(entry));
+  StartSocket();
   return true;
 }
 
