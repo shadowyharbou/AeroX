@@ -45,7 +45,23 @@ jobs:
             --default-branch=stable \
             --repo=repo \
             build-flatpak-ci \
-            packaging/flatpak/space.bigrat.mocktail.json
+            packaging/flatpak/space.bigrat.mocktail.json || {
+              rc=$?
+              echo "::group::appstream diagnostics"
+              appstreamcli --version || true
+              find build-flatpak-ci/files/share -maxdepth 4 \
+                \( -path '*metainfo*' -o -path '*applications*' -o -path '*icons*' \) \
+                -printf '%M %s %p\n' | sort | head -80 || true
+              G_MESSAGES_DEBUG=all appstreamcli compose --no-color --verbose \
+                --origin=diag \
+                --components=space.bigrat.mocktail,space.bigrat.mocktail.desktop \
+                --prefix=/ --result-root=/tmp/diag-root \
+                --data-dir=/tmp/diag-root/app-info \
+                --icons-dir=/tmp/diag-root/icons \
+                build-flatpak-ci/files 2>&1 | tail -120 || true
+              echo "::endgroup::"
+              exit "$rc"
+            }
           flatpak build-bundle \
             --arch=x86_64 \
             repo \
