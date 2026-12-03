@@ -268,11 +268,10 @@ std::filesystem::path AeroxWorkspaceRoot(
   if (override_path != nullptr && override_path[0] != '\0') {
     return std::filesystem::path(override_path);
   }
-  const char* home = std::getenv("HOME");
-  const std::filesystem::path base =
-      home != nullptr && home[0] != '\0' ? std::filesystem::path(home)
-                                          : paths.data_root();
-  return base / "AeroX";
+  // $HOME inside the Flatpak sandbox is not the host's home directory:
+  // writes there do not persist. Keep the workspace under the app's own data
+  // root, which is private, persistent and already used for other state.
+  return paths.data_root() / "AeroX";
 }
 
 std::filesystem::path AeroxLicensePath(
