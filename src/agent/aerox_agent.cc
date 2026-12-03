@@ -32,6 +32,19 @@ namespace {
 constexpr std::size_t kPrologueBytes = 16;
 constexpr int kSelftestResumeCount = 20;
 
+// Roblox's Luau keeps global/stack/base/top further into lua_State than
+// upstream, and its Closure carries an extra field before env. All of these
+// are measured on the live client rather than taken from upstream headers.
+constexpr std::size_t kLuaStateGlobal = 0x68;
+constexpr std::size_t kLuaStateTop = 0x80;
+constexpr std::size_t kClosureEnvironment = 0x18;
+constexpr std::size_t kEnvironmentMask = 0x70;
+constexpr std::size_t kTValueSize = 16;
+
+// Capability bits the sandbox checks. The full set opens every field the
+// client exposes to its own scripts.
+constexpr std::uint64_t kFullCapabilityMask = 0xffffffffffffffffULL;
+
 // Offsets are relative to the mapped ELF image base for each supported
 // payload. Every entry is validated against the expected entry bytes before
 // the patch is written.
@@ -258,7 +271,7 @@ bool ExecuteSource(void* lua_state, const std::string& source,
     *error = "lua_newthread failed";
     return false;
   }
-  const int load_status = load(thread, "=aerox", 
+  const int load_status = load(thread, "=aerox",
                                reinterpret_cast<const char*>(
                                    compiled.bytecode.data()),
                                compiled.bytecode.size(), 0);
@@ -269,10 +282,48 @@ bool ExecuteSource(void* lua_state, const std::string& source,
                                 : "luau_load failed";
     return false;
   }
+
+  // The game checks capabilities on the closure's environment, not on the
+  // thread: the mask is [[closure + 0x18] + 0x70]. A fresh thread has no
+  // environment of its own, so the chunk inherits a weak one and Players,
+  // Camera and friends stay closed. Lend it a full mask for the duration of
+  // the run and put the original pointer back afterwards.
+  void* closure = nullptr;
+  void* environment = nullptr;
+  void* saved_mask = nullptr;
+  void* mask_slot = nullptr;
+  if constexpr (true) {
+    const std::uintptr_t top_slot =
+        *reinterpret_cast<std::uintptr_t*>(
+            static_cast<unsigned char*>(thread) + kLuaStateTop);
+    closure = *reinterpret_cast<void**>(
+        reinterpret_cast<unsigned char*>(top_slot) - kTValueSize);
+    if (closure != nullptr) {
+      environment = *reinterpret_cast<void**>(
+          static_cast<unsigned char*>(closure) + kClosureEnvironment);
+    }
+    if (environment != nullptr) {
+      mask_slot = static_cast<unsigned char*>(environment) + kEnvironmentMask;
+      saved_mask = *reinterpret_cast<void**>(mask_slot);
+      *reinterpret_cast<void**>(mask_slot) =
+          const_cast<std::uint64_t*>(&kFullCapabilityMask);
+      std::fprintf(stderr,
+                   "[aerox.agent] lent capabilities: closure=%p env=%p "
+                   "mask %p -> %#llx\n",
+                   closure, environment, saved_mask,
+                   static_cast<unsigned long long>(kFullCapabilityMask));
+    }
+  }
+
   int status = resume(thread, lua_state, 0);
   for (int yields = 0; status == 4 && yields < 10000; ++yields) {
     status = resume(thread, nullptr, 0);
   }
+
+  if (mask_slot != nullptr) {
+    *reinterpret_cast<void**>(mask_slot) = saved_mask;
+  }
+
   std::size_t length = 0;
   const char* value = tostring(thread, -1, &length);
   if (status == 0) {
