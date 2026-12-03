@@ -125,6 +125,25 @@ local function __parent_exists(p)
   return __has_dir(parent)
 end
 
+local function __flush_now()
+  local parts = {}
+  for path in pairs(__fs.writes) do
+    parts[#parts + 1] = "w" .. #path .. "\31" .. path .. #__fs.writes[path] .. "\31" .. __fs.writes[path]
+  end
+  for path in pairs(__fs.dels) do
+    parts[#parts + 1] = "d" .. #path .. "\31" .. path .. "0\31"
+  end
+  for path in pairs(__fs.mks) do
+    parts[#parts + 1] = "m" .. #path .. "\31" .. path .. "0\31"
+  end
+  for path in pairs(__fs.rms) do
+    parts[#parts + 1] = "r" .. #path .. "\31" .. path .. "0\31"
+  end
+  __fs.writes, __fs.dels, __fs.mks, __fs.rms = {}, {}, {}, {}
+  if #parts == 0 then return end
+  coroutine.yield("\31aerox-flush" .. table.concat(parts))
+end
+
 writefile = function(p, d)
   p = __norm(p)
   if not __parent_exists(p) then error("aerox: parent folder does not exist", 2) end
@@ -204,25 +223,6 @@ getfilesize = function(p)
   return #v
 end
 getcustomasset = function(p) error("aerox: getcustomasset needs the host", 2) end
-
-local function __flush_now()
-  local parts = {}
-  for path in pairs(__fs.writes) do
-    parts[#parts + 1] = "w" .. #path .. "\31" .. path .. #__fs.writes[path] .. "\31" .. __fs.writes[path]
-  end
-  for path in pairs(__fs.dels) do
-    parts[#parts + 1] = "d" .. #path .. "\31" .. path .. "0\31"
-  end
-  for path in pairs(__fs.mks) do
-    parts[#parts + 1] = "m" .. #path .. "\31" .. path .. "0\31"
-  end
-  for path in pairs(__fs.rms) do
-    parts[#parts + 1] = "r" .. #path .. "\31" .. path .. "0\31"
-  end
-  __fs.writes, __fs.dels, __fs.mks, __fs.rms = {}, {}, {}, {}
-  if #parts == 0 then return end
-  coroutine.yield("\31aerox-flush" .. table.concat(parts))
-end
 
 getgenv = function() return _G end
 _G.__aerox_fs_flush = __flush_now
