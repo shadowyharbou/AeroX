@@ -37,21 +37,10 @@ constexpr int kSelftestResumeCount = 20;
 // are measured on the live client rather than taken from upstream headers.
 constexpr std::size_t kLuaStateGlobal = 0x68;
 constexpr std::size_t kLuaStateTop = 0x80;
-constexpr std::size_t kLuaStateStack = 0x70;
-constexpr std::size_t kLuaStateBase = 0x78;
-constexpr std::size_t kLuaStateStackLast = 0x80;
-constexpr std::size_t kLuaStateCallInfo = 0x58;
-constexpr std::size_t kLuaStateBaseCallInfo = 0x48;
-constexpr std::size_t kCallInfoSize = 0x30;
-constexpr std::size_t kCallInfoFunc = 0x08;
-constexpr std::size_t kCallInfoTop = 0x10;
 constexpr std::size_t kClosureEnvironment = 0x18;
 constexpr std::size_t kEnvironmentMask = 0x70;
 constexpr std::size_t kTValueSize = 16;
 
-// Upper bound on threads walked from the VM's own thread list.
-constexpr int kMaxThreads = 512;
-constexpr int kMaxFramesPerThread = 512;
 
 // Capability bits the sandbox checks. The full set opens every field the
 // client exposes to its own scripts. Mutable because the sandbox stores a
@@ -300,59 +289,6 @@ void** LendCapabilities(void* closure) {
   return slot;
 }
 
-// Walks every call frame of a thread and lends capabilities to each frame's
-// closure, because the sandbox resolves the mask from the innermost frame at
-// the moment a property is touched.
-int LendCapabilitiesOnThread(void* thread) {
-  if (thread == nullptr || !IsMapped(thread)) return 0;
-  std::uintptr_t call_info = *reinterpret_cast<std::uintptr_t*>(
-      static_cast<unsigned char*>(thread) + kLuaStateCallInfo);
-  const std::uintptr_t base_info = *reinterpret_cast<std::uintptr_t*>(
-      static_cast<unsigned char*>(thread) + kLuaStateBaseCallInfo);
-  if (call_info == 0 || base_info == 0 || call_info < base_info) return 0;
-  int lent = 0;
-  for (int frame = 0; frame < kMaxFramesPerThread && call_info >= base_info;
-       ++frame) {
-    const std::uintptr_t func =
-        *reinterpret_cast<std::uintptr_t*>(call_info + kCallInfoFunc);
-    if (func != 0 && IsMapped(reinterpret_cast<void*>(func))) {
-      void* closure = *reinterpret_cast<void**>(func);
-      if (LendCapabilities(closure) != nullptr) ++lent;
-    }
-    call_info -= kCallInfoSize;
-  }
-  return lent;
-}
-// Threads are reachable from lua_newthread results and from the global
-// state's own references. Walking the frames of the threads the client is
-// running is what the sandbox reads, so open the ones we can see.
-int LendCapabilitiesAcrossThreads(void* global_state, void* extra_thread) {
-  int lent = LendCapabilitiesOnThread(extra_thread);
-  if (g_state.main_thread != nullptr) {
-    lent += LendCapabilitiesOnThread(g_state.main_thread);
-  }
-  if (global_state == nullptr || !IsMapped(global_state)) return lent;
-  std::uintptr_t main_thread = 0;
-  for (std::size_t offset = 0; offset + sizeof(void*) <= 0x400;
-       offset += sizeof(void*)) {
-    void* candidate = *reinterpret_cast<void**>(
-        static_cast<unsigned char*>(global_state) + offset);
-    if (candidate == nullptr || !IsMapped(candidate)) continue;
-    if (*reinterpret_cast<std::uintptr_t*>(
-            static_cast<unsigned char*>(candidate) + kLuaStateGlobal) !=
-        reinterpret_cast<std::uintptr_t>(global_state)) {
-      continue;
-    }
-    main_thread = reinterpret_cast<std::uintptr_t>(candidate);
-    break;
-  }
-  if (main_thread != 0) {
-    lent += LendCapabilitiesOnThread(reinterpret_cast<void*>(main_thread));
-  }
-  return lent;
-}
-
-
 std::string WithIdentityPrelude(const std::string& source) {
   static constexpr char kPrelude[] =
       "local __aerox_identity = 8\n"
@@ -425,17 +361,14 @@ bool ExecuteSource(void* lua_state, const std::string& source,
     saved_mask = *reinterpret_cast<void**>(mask_slot);
     *reinterpret_cast<void**>(mask_slot) = &g_full_capability_mask;
   }
-  const int lent = LendCapabilitiesAcrossThreads(g_state.global_state, thread);
   if (TraceCapabilities()) {
     std::fprintf(stderr,
-                 "[aerox.agent] capabilities: env=%p mask=%p (was %p), "
-                 "%d frame(s) opened\n",
-                 chunk_environment, mask_slot, saved_mask, lent);
+                 "[aerox.agent] capabilities: env=%p mask=%p (was %p)\n",
+                 chunk_environment, mask_slot, saved_mask);
   }
 
   int status = resume(thread, lua_state, 0);
   for (int yields = 0; status == 4 && yields < 10000; ++yields) {
-    LendCapabilitiesAcrossThreads(g_state.global_state, thread);
     status = resume(thread, nullptr, 0);
   }
 
