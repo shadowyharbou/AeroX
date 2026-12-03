@@ -281,7 +281,7 @@ bool ValidateAeroxLicenseRemotely(
     const std::shared_ptr<mocktail::services::HttpClient>& http_client) {
   const char* endpoint = std::getenv("AEROX_LICENSE_ENDPOINT");
   if (endpoint == nullptr || endpoint[0] == '\0') {
-    return true;
+    endpoint = "https://aerox.darlene-rand-1994.workers.dev/v1/license/validate";
   }
   nlohmann::json request_body = {
       {"key", key},
