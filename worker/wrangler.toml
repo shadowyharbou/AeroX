@@ -1,19 +1,15 @@
-name = "aerox-license-beta"
+name = "aerox"
 main = "aerox-license-worker.js"
 compatibility_date = "2026-12-03"
+
+# This is the script behind https://aerox.darlene-rand-1994.workers.dev.
+# Device binding lives in KV: the first install_id to claim a key is appended
+# to that key's record.
 
 [[kv_namespaces]]
 binding = "LICENSES"
 id = "9ba0ad6d55354704b5fec6a2b8c9b627"
 preview_id = "2ba0aa33aa4f4bc596d73dd5618a1e3c"
-
-[[durable_objects.bindings]]
-name = "LICENSE_BINDINGS"
-class_name = "LicenseBinding"
-
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["LicenseBinding"]
 
 [vars]
 # Never put Worker secrets or Roblox cookies in this file.
