@@ -24,6 +24,8 @@
 #include <thread>
 #include <vector>
 
+#include "agent/aerox_api.h"
+#include "agent/aerox_fs.h"
 #include "agent/aerox_bytecode.h"
 
 namespace aerox::agent {
@@ -318,6 +320,14 @@ std::string WithIdentityPrelude(const std::string& source) {
   return std::string(kPrelude) + source;
 }
 
+// Identity helpers plus the executor API. The API prelude talks to the agent
+// through yields, so it must run unchanged inside the sandbox.
+std::string WithApiPrelude(const std::string& source) {
+  std::string body = aerox::api::Prelude() + source +
+                     "\nif _G.__aerox_fs then _G.__aerox_fs_flush() end\n";
+  return WithIdentityPrelude(body);
+}
+
 bool ExecuteSource(void* lua_state, const std::string& source,
                    std::string* result, std::string* error) {
   const BuildLayout& layout = *g_state.layout;
@@ -330,7 +340,7 @@ bool ExecuteSource(void* lua_state, const std::string& source,
       reinterpret_cast<LuaToStringFn>(base + layout.lua_tolstring);
 
   const aerox::luau::CompileResult compiled =
-      aerox::luau::CompileToWireBytecode(WithIdentityPrelude(source), "=aerox");
+      aerox::luau::CompileToWireBytecode(WithApiPrelude(source), "=aerox");
   if (!compiled) {
     *error = compiled.error;
     return false;
@@ -406,8 +416,23 @@ bool ExecuteSource(void* lua_state, const std::string& source,
                  environment_lent ? 1 : 0);
   }
 
+  // Writes the script collected are flushed once, after it finishes. The
+  // script appends one final chunk that yields the flush marker; the agent
+  // applies it through the C++ sandbox before the run is reported.
   int status = resume(thread, lua_state, 0);
   for (int yields = 0; status == 4 && yields < 10000; ++yields) {
+    std::size_t length = 0;
+    const char* yielded = tostring(thread, -1, &length);
+    if (yielded != nullptr && length >= 12) {
+      const std::string value(yielded, length);
+      if (aerox::api::IsFlushMarker(value)) {
+        const std::string failure = aerox::api::ApplyFlush(value.substr(12));
+        if (!failure.empty()) {
+          std::fprintf(stderr, "[aerox.agent] flush failed: %s\n",
+                       failure.c_str());
+        }
+      }
+    }
     status = resume(thread, nullptr, 0);
   }
 
@@ -767,6 +792,12 @@ bool Start(const std::string& build_id, std::uintptr_t library_base) {
   g_started.store(true, std::memory_order_release);
   std::fprintf(stderr, "[aerox.agent] lua_resume entry hooked at %p\n",
                reinterpret_cast<void*>(entry));
+  {
+    const char* workspace = std::getenv("AEROX_WORKSPACE_ROOT");
+    if (workspace != nullptr && workspace[0] != '\0') {
+      aerox::agent::SetWorkspaceRoot(workspace);
+    }
+  }
   StartSocket();
   return true;
 }

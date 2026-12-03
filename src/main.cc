@@ -259,6 +259,22 @@ std::string ReadOrCreateAeroxInstallId(
   return WriteLicenseKey(path, value) ? value : std::string();
 }
 
+// The executor workspace. Scripts can only ever touch this tree; the agent
+// enforces that in C++ with canonical path checks, so the Lua side cannot
+// address anything outside it.
+std::filesystem::path AeroxWorkspaceRoot(
+    const mocktail::runtime::RuntimePaths& paths) {
+  const char* override_path = std::getenv("AEROX_WORKSPACE_ROOT");
+  if (override_path != nullptr && override_path[0] != '\0') {
+    return std::filesystem::path(override_path);
+  }
+  const char* home = std::getenv("HOME");
+  const std::filesystem::path base =
+      home != nullptr && home[0] != '\0' ? std::filesystem::path(home)
+                                          : paths.data_root();
+  return base / "AeroX";
+}
+
 std::filesystem::path AeroxLicensePath(
     const mocktail::runtime::RuntimePaths& paths) {
   const char* override_path = std::getenv("AEROX_LICENSE_FILE");
@@ -625,6 +641,18 @@ int main(int argc, char* argv[]) {
       !EnsureAeroxLicense(paths, std::make_shared<mocktail::services::CurlHttpClient>())) {
     std::cerr << "[aerox] a license key is required to start AeroX\n";
     return EXIT_FAILURE;
+  }
+  {
+    const std::filesystem::path workspace = AeroxWorkspaceRoot(paths);
+    std::error_code workspace_error;
+    std::filesystem::create_directories(workspace, workspace_error);
+    if (workspace_error) {
+      std::cerr << "[aerox] cannot create the executor workspace at "
+                << workspace << ": " << workspace_error.message() << '\n';
+      return EXIT_FAILURE;
+    }
+    ::setenv("AEROX_WORKSPACE_ROOT", workspace.c_str(), 1);
+    std::cout << "  [aerox] executor workspace: " << workspace << '\n';
   }
   if (command_line.options.force_run_latest) {
     std::cerr << "[runtime] WARNING: latest Roblox will run once without "

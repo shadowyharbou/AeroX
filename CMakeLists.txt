@@ -598,6 +598,8 @@ mocktail_apply_compile_options(aerox_luau)
 add_library(mocktail_legacy_runtime STATIC
   src/legacy/legacy_runtime.cc
   src/agent/aerox_agent.cc
+  src/agent/aerox_api.cc
+  src/agent/aerox_fs.cc
   src/runtime/roblox_text_input_jni_bridge.cc
 )
 target_include_directories(mocktail_legacy_runtime PRIVATE include src)
