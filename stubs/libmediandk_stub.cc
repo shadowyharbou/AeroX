@@ -95,3 +95,41 @@ AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*) {
 }
 
 }  // extern "C"
+
+// --- Camera / image-reader API surface added by Roblox 2.748 ---
+// Roblox links these unconditionally; returning "unsupported" keeps the ELF
+// loadable, and the engine falls back to its no-camera path.
+struct AImageReader {};
+struct AImage {};
+struct AHardwareBuffer {};
+struct ANativeWindow;
+
+extern "C" {
+
+AMediaCodec* AMediaCodec_createCodecByName(const char*) { return nullptr; }
+
+media_status_t AImageReader_newWithUsage(int32_t, int32_t, int32_t, uint64_t,
+                                         AImageReader** reader) {
+  if (reader) *reader = nullptr;
+  return AMEDIA_ERROR_UNKNOWN;
+}
+void AImageReader_delete(AImageReader*) {}
+ANativeWindow* AImageReader_getWindow(AImageReader*) { return nullptr; }
+media_status_t AImageReader_acquireNextImage(AImageReader*, AImage** image) {
+  if (image) *image = nullptr;
+  return AMEDIA_ERROR_UNKNOWN;
+}
+void AImage_delete(AImage*) {}
+media_status_t AImage_getHardwareBuffer(const AImage*,
+                                        AHardwareBuffer** buffer) {
+  if (buffer) *buffer = nullptr;
+  return AMEDIA_ERROR_UNKNOWN;
+}
+media_status_t AImage_getTimestamp(const AImage*, int64_t* timestamp_ns) {
+  if (timestamp_ns) *timestamp_ns = 0;
+  return AMEDIA_ERROR_UNKNOWN;
+}
+void AHardwareBuffer_acquire(AHardwareBuffer*) {}
+void AHardwareBuffer_release(AHardwareBuffer*) {}
+
+}  // extern "C"

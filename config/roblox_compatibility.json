@@ -141,6 +141,18 @@
       "allow_host_abi_bridges": true,
       "allow_host_constructor_replay": true,
       "reason": "Exact ARM64 Build-ID native allocator and pre-JNI registry profile; constructor replay includes the relocated process-load checkpoint at index 7. Validated with AArch64-emulated OpenGL ES presentation and lifecycle shutdown; activation still requires the selected graphics backend's readiness canary."
+    },
+    {
+      "version_name": "2.748.1527",
+      "version_code": 22294,
+      "abi": "x86_64",
+      "elf_build_id": "00ce2627eafafafe6257fdf5a544879fa2da7424",
+      "status": "supported",
+      "default_allowed": true,
+      "allow_legacy_binary_patches": false,
+      "allow_host_abi_bridges": true,
+      "allow_host_constructor_replay": true,
+      "reason": "AeroX exact Build-ID profile re-anchored on the 2.748 native mimalloc layout: thread-heap TLS lookup, 0x400 size class, and 0xe8 free-list slot identified the allocator family; the relocated .init_array (2355 entries) places the mimalloc process-load constructor at index 6. Native mimalloc retained, no code patches."
     }
   ]
 }

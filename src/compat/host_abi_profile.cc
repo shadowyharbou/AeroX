@@ -184,6 +184,36 @@ constexpr HostAbiProfile kProfiles[] = {
      2,
      {0x1f7b131, 0x70c7868},
      HostAllocatorStrategy::kNativeMimalloc},
+    // Roblox 2.748.1527 (Build ID 00ce2627...). The native page allocator was
+    // recompiled: the prologue of the small-allocation path gained two callee
+    // saves, so upstream's 24-instruction masked signature no longer lands.
+    // Entries below were re-anchored by allocator-role structure in the
+    // payload itself (thread-heap TLS lookup, 0x400 size class, 0xe8 free-list
+    // slot, arena table indexing) rather than by byte identity. The init_array
+    // shrank to 2355 entries and the mimalloc process-load constructor moved
+    // to index 6. Native mimalloc is retained, matching every verified profile.
+    {"00ce2627eafafafe6257fdf5a544879fa2da7424",
+     {{{0x1ae98ce, HostBridgeKind::kAllocate, "small-allocate"},
+       {0x1aed59f, HostBridgeKind::kUsableSize, "usable-size"},
+       {0x1fbae31, HostBridgeKind::kReallocate, "reallocate"},
+       {0x1ae94ea, HostBridgeKind::kAllocate, "allocate"},
+       {0x1b080c9, HostBridgeKind::kAlignedAllocate,
+        "aligned-allocate-direct"},
+       {0x1aeea13, HostBridgeKind::kFree, "free"}}},
+     6,
+     {0x808a080, 0x7737b00, 0x77f6458, 0x400, 0x1ae9c87, 0x1aeda4a,
+      0x808a070, 0x808a100, 0x400000},
+     {0x1ae94ea, 0x1aeea13},
+     0x6ff07c0,
+     2355,
+     {{{2, 2355}}},
+     1,
+     {{{2, 2355}}},
+     1,
+     6,
+     {0x1ae9500, 0x7737b08},
+     HostAllocatorStrategy::kNativeMimalloc,
+     false},
     // Roblox 2.721.1108 researched baseline.
     {"50e1b0abd123350e794226062fe3a1ef360c5f0d",
      {{{0x1f24322, HostBridgeKind::kAllocate, "small-allocate"}}},
